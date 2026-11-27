@@ -144,6 +144,15 @@ namespace WalkingPatterns.Api.Controllers
             }
         }
 
+        [HttpPost("projects/{projectId:int}/reconcile-totals")]
+        public async Task<IActionResult> ReconcileTotals(int projectId)
+        {
+            var financials = await _projectService.ReconcileProjectTotalsAsync(projectId);
+            return financials == null
+                ? NotFound(new { message = "Project not found." })
+                : Ok(financials);
+        }
+
         [HttpDelete("orders/{orderId:int}")]
         public async Task<IActionResult> DeleteOrder(int orderId)
         {

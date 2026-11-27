@@ -52,31 +52,19 @@ namespace WalkingPatterns.Api.Services
         public async Task<ProjectDetailPageResponse?> GetProjectDetailPageAsync(int projectId)
         {
             var project = await _context.ProjectVersionDetails
-                .Include(item => item.ProjectDetails)
                 .SingleOrDefaultAsync(item => item.Id == projectId);
 
             if (project == null)
                 return null;
 
-            var modules = project.ProjectDetails
-                .GroupBy(detail => detail.RoomName)
-                .Select(group =>
-                {
-                    var accessories = group.Sum(detail => ParseCommaSeparatedTotal(detail.Accessories));
-                    var services = group.Sum(detail => ParseCommaSeparatedTotal(detail.Services));
-                    var total = group.Sum(detail => ParseCommaSeparatedTotal(detail.Total));
-
-                    return new ModuleSummaryResponse
-                    {
-                        ProjectDetailId = group.First().Id,
-                        RoomName = group.Key,
-                        Accessories = accessories,
-                        Services = services,
-                        Total = total,
-                        Woodwork = total - accessories - services
-                    };
-                })
-                .ToList();
+            var orders = await _context.OrderDetails
+                .AsNoTracking()
+                .Where(order =>
+                    order.ProjectId == projectId &&
+                    order.ProjectVersionDetailsId == projectId)
+                .OrderBy(order => order.OrderId)
+                .ToListAsync();
+            var modules = ProjectTotalCalculator.SummarizeOrders(orders);
 
             return new ProjectDetailPageResponse
             {
@@ -145,15 +133,14 @@ namespace WalkingPatterns.Api.Services
             if (project == null)
                 return null;
 
-            var grandTotal = await _context.OrderDetails
-                .Where(order => order.ProjectVersionDetailsId == projectId)
-                .SumAsync(order => order.TotalPrice);
+            var grandTotal = await GetCheckedOutGrandTotalAsync(projectId);
+            var discount = Math.Min(Math.Max(project.DiscountAmount, 0d), grandTotal);
 
             return new ProjectFinancialResponse
             {
                 GrandTotal = grandTotal,
-                DiscountAmount = project.DiscountAmount,
-                DiscountedTotal = grandTotal - project.DiscountAmount
+                DiscountAmount = discount,
+                DiscountedTotal = grandTotal - discount
             };
         }
 
@@ -164,9 +151,7 @@ namespace WalkingPatterns.Api.Services
             if (project == null)
                 return null;
 
-            var grandTotal = await _context.OrderDetails
-                .Where(order => order.ProjectVersionDetailsId == projectId)
-                .SumAsync(order => order.TotalPrice);
+            var grandTotal = await GetCheckedOutGrandTotalAsync(projectId);
 
             if (discountAmount < 0 || discountAmount > grandTotal)
                 throw new ArgumentOutOfRangeException(nameof(discountAmount), "Invalid discount amount.");
@@ -185,6 +170,18 @@ namespace WalkingPatterns.Api.Services
             };
         }
 
+        public async Task<ProjectFinancialResponse?> ReconcileProjectTotalsAsync(int projectId)
+        {
+            var project = await _context.ProjectVersionDetails.FindAsync(projectId);
+            if (project == null)
+                return null;
+
+            await ReconcileProjectDetailsFromOrdersAsync(project);
+            await RecalculateProjectTotalsAsync(project);
+            await _context.SaveChangesAsync();
+            return ToFinancialResponse(project);
+        }
+
         public async Task<bool> DeleteOrderAsync(int orderId)
         {
             var order = await _context.OrderDetails.FindAsync(orderId);
@@ -192,7 +189,28 @@ namespace WalkingPatterns.Api.Services
             if (order == null)
                 return false;
 
+            var project = await _context.ProjectVersionDetails.FindAsync(order.ProjectVersionDetailsId);
+            var room = order.UtilityName ?? order.UtilityNameOld;
+            var matchingDetail = room == null
+                ? null
+                : (await _context.ProjectDetails
+                    .Where(detail => detail.ProjectId == order.ProjectVersionDetailsId && detail.RoomName == room)
+                    .ToListAsync())
+                    .FirstOrDefault(detail =>
+                        Math.Abs(ProjectTotalCalculator.Parse(detail.Total) - order.TotalPrice) < 0.005d &&
+                        detail.Width == (order.Width ?? string.Empty) &&
+                        detail.Height == (order.Height ?? string.Empty) &&
+                        detail.Depth == (order.Depth ?? string.Empty));
+
             _context.OrderDetails.Remove(order);
+            if (matchingDetail != null)
+                _context.ProjectDetails.Remove(matchingDetail);
+
+            if (project != null)
+            {
+                await ReconcileProjectDetailsFromOrdersAsync(project);
+                await RecalculateProjectTotalsAsync(project);
+            }
             await _context.SaveChangesAsync();
 
             return true;
@@ -226,7 +244,14 @@ namespace WalkingPatterns.Api.Services
 
             _context.OrderDetails.RemoveRange(relatedOrders);
             _context.ProjectDetails.RemoveRange(projectDetails);
+            var project = await _context.ProjectVersionDetails.FindAsync(projectId);
             await _context.SaveChangesAsync();
+            if (project != null)
+            {
+                await ReconcileProjectDetailsFromOrdersAsync(project);
+                await RecalculateProjectTotalsAsync(project);
+                await _context.SaveChangesAsync();
+            }
             await transaction.CommitAsync();
 
             return true;
@@ -452,18 +477,8 @@ namespace WalkingPatterns.Api.Services
 
             await _context.SaveChangesAsync();
 
-            var grandTotal = await _context.OrderDetails
-                .Where(order => order.ProjectVersionDetailsId == projectId)
-                .SumAsync(order => order.TotalPrice);
-
-            var discountAmount = project.DiscountAmount;
-            if (double.IsNaN(discountAmount) || double.IsInfinity(discountAmount) || discountAmount < 0)
-                discountAmount = 0;
-            else if (discountAmount > grandTotal)
-                discountAmount = grandTotal;
-            project.GrandTotal = grandTotal;
-            project.DiscountAmount = discountAmount;
-            project.DiscountedTotal = grandTotal - discountAmount;
+            await ReconcileProjectDetailsFromOrdersAsync(project);
+            await RecalculateProjectTotalsAsync(project);
             project.VersionNumber = IncrementCheckoutVersion(project.VersionNumber, hasExistingCheckout);
 
             await _context.SaveChangesAsync();
@@ -479,6 +494,73 @@ namespace WalkingPatterns.Api.Services
                 VersionNumber = project.VersionNumber
             };
         }
+
+        private async Task<double> GetCheckedOutGrandTotalAsync(int projectId)
+        {
+            var orders = await _context.OrderDetails
+                .AsNoTracking()
+                .Where(order => order.ProjectId == projectId && order.ProjectVersionDetailsId == projectId)
+                .ToListAsync();
+            return ProjectTotalCalculator.CalculateGrandTotal(orders);
+        }
+
+        private async Task RecalculateProjectTotalsAsync(ProjectVersionDetails project)
+        {
+            var grandTotal = await GetCheckedOutGrandTotalAsync(project.Id);
+            var discountAmount = project.DiscountAmount;
+            if (double.IsNaN(discountAmount) || double.IsInfinity(discountAmount) || discountAmount < 0)
+                discountAmount = 0;
+            discountAmount = Math.Min(discountAmount, grandTotal);
+            project.GrandTotal = grandTotal;
+            project.DiscountAmount = discountAmount;
+            project.DiscountedTotal = grandTotal - discountAmount;
+        }
+
+        private async Task ReconcileProjectDetailsFromOrdersAsync(ProjectVersionDetails project)
+        {
+            var details = await _context.ProjectDetails
+                .Where(detail => detail.ProjectId == project.Id)
+                .ToListAsync();
+            var orders = await _context.OrderDetails
+                .Where(order => order.ProjectId == project.Id && order.ProjectVersionDetailsId == project.Id)
+                .ToListAsync();
+
+            foreach (var group in orders.GroupBy(order => order.UtilityName ?? order.UtilityNameOld ?? string.Empty))
+            {
+                var roomDetails = details.Where(detail => detail.RoomName == group.Key).ToList();
+                if (roomDetails.Count == 0)
+                    continue;
+
+                var target = roomDetails[0];
+                target.Woodwork = group.Sum(order => order.MaterialTotal).ToString(CultureInfo.InvariantCulture);
+                target.Accessories = group.Sum(order => order.AccessoriesTotal).ToString(CultureInfo.InvariantCulture);
+                target.Services = group.Sum(order => order.AdditionalItemsTotal).ToString(CultureInfo.InvariantCulture);
+                target.Total = group.Sum(order => order.TotalPrice).ToString(CultureInfo.InvariantCulture);
+                foreach (var duplicate in roomDetails.Skip(1))
+                {
+                    duplicate.Woodwork = "0";
+                    duplicate.Accessories = "0";
+                    duplicate.Services = "0";
+                    duplicate.Total = "0";
+                }
+            }
+
+            foreach (var orphan in details.Where(detail => !orders.Any(order => (order.UtilityName ?? order.UtilityNameOld ?? string.Empty) == detail.RoomName)))
+            {
+                orphan.Woodwork = "0";
+                orphan.Accessories = "0";
+                orphan.Services = "0";
+                orphan.Total = "0";
+            }
+        }
+
+        private static ProjectFinancialResponse ToFinancialResponse(ProjectVersionDetails project)
+            => new()
+            {
+                GrandTotal = project.GrandTotal,
+                DiscountAmount = project.DiscountAmount,
+                DiscountedTotal = project.DiscountedTotal
+            };
 
         private void AddCheckoutRows(
             ProjectVersionDetails project, string? parent, string? utilityName, string? utilityNameOld,

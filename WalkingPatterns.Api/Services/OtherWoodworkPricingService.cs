@@ -303,7 +303,7 @@ public class OtherWoodworkPricingService : IOtherWoodworkPricingService
     private async Task SyncTotals(ProjectVersionDetails project, string room)
     {
         var orders = await _context.OrderDetails.Where(x => x.ProjectId == project.Id && x.ProjectVersionDetailsId == project.Id && x.UtilityName == room).ToListAsync(); var details = await _context.ProjectDetails.Where(x => x.ProjectId == project.Id && x.RoomName == room).ToListAsync();
-        if (details.Count > 0) { details[0].Woodwork = orders.Sum(x => x.MaterialTotal).ToString(CultureInfo.InvariantCulture); details[0].Accessories = "0"; details[0].Services = orders.Sum(x => x.AdditionalItemsTotal).ToString(CultureInfo.InvariantCulture); details[0].Total = orders.Sum(x => x.TotalPrice).ToString(CultureInfo.InvariantCulture); }
+        if (details.Count > 0) { details[0].Woodwork = orders.Sum(x => x.MaterialTotal).ToString(CultureInfo.InvariantCulture); details[0].Accessories = "0"; details[0].Services = orders.Sum(x => x.AdditionalItemsTotal).ToString(CultureInfo.InvariantCulture); details[0].Total = orders.Sum(x => x.TotalPrice).ToString(CultureInfo.InvariantCulture); foreach (var detail in details.Skip(1)) { detail.Woodwork = "0"; detail.Accessories = "0"; detail.Services = "0"; detail.Total = "0"; } }
         var all = await _context.ProjectDetails.Where(x => x.ProjectId == project.Id).ToListAsync(); var total = all.Sum(x => double.TryParse(x.Total, NumberStyles.Float, CultureInfo.InvariantCulture, out var value) ? value : 0d); project.GrandTotal = total; project.DiscountAmount = Math.Min(Math.Max(project.DiscountAmount, 0), total); project.DiscountedTotal = total - project.DiscountAmount;
     }
 

@@ -12,6 +12,7 @@ namespace WalkingPatterns.Api.Interfaces
         Task<ProjectOrdersResponse?> GetOrdersByProjectDetailIdAsync(int projectDetailId);
         Task<ProjectFinancialResponse?> GetProjectFinancialsAsync(int projectId);
         Task<ProjectFinancialResponse?> ApplyDiscountAsync(int projectId, double discountAmount);
+        Task<ProjectFinancialResponse?> ReconcileProjectTotalsAsync(int projectId);
         Task<bool> DeleteOrderAsync(int orderId);
         Task<bool> DeleteProjectModuleAsync(int projectId, int projectDetailId);
         Task<bool> RenameProjectModuleAsync(int projectId, int projectDetailId, string newRoomName);
